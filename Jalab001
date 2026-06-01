@@ -1,0 +1,219 @@
+import asyncio
+import logging
+import os
+import sys
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import CommandStart
+from aiogram.types import FSInputFile
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+from yt_dlp import YoutubeDL
+from aiohttp import web
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_webhook
+
+# --- SOZLAMALAR ---
+TOKEN = os.getenv("BOT_TOKEN", "8923924555:AAF_XYp2YR0A2_BgsPhmttYK_J4mx_NEfqk") 
+CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "@dls26akks")
+
+# Webhook sozlamalari (Faqat Renderda ishlatiladi)
+WEB_SERVER_HOST = "0.0.0.0"
+WEB_SERVER_PORT = int(os.getenv("PORT", 8000))
+WEBHOOK_PATH = f"/webhook/{TOKEN}"
+BASE_WEBHOOK_URL = os.getenv("BASE_WEBHOOK_URL") 
+
+logging.basicConfig(level=logging.INFO, stream=sys.stdout)
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+
+# Obunani tekshirish
+async def check_subscription(user_id):
+    try:
+        member = await bot.get_chat_member(chat_id=CHANNEL_USERNAME, user_id=user_id)
+        return member.status in ["member", "administrator", "creator"]
+    except Exception as e:
+        logging.error(f"Obunani tekshirishda xato: {e}")
+        return False
+
+# Tugmalar
+def get_sub_keyboard():
+    clean_username = CHANNEL_USERNAME.replace("@", "")
+    builder = InlineKeyboardBuilder()
+    builder.add(types.InlineKeyboardButton(text="Kanalga obuna bo'lish", url=f"https://t.me/{clean_username}"))
+    builder.add(types.InlineKeyboardButton(text="Obunani tekshirish", callback_data="check_sub"))
+    return builder.as_markup()
+
+@dp.message(CommandStart())
+async def command_start_handler(message: types.Message):
+    is_sub = await check_subscription(message.from_user.id)
+    if not is_sub:
+        await message.answer("Botdan foydalanish uchun kanalimizga obuna bo'ling!", reply_markup=get_sub_keyboard())
+        return
+    await message.answer("Assalomu alaykum! Menga video linkini yoki qo'shiqchi nomini yuboring.")
+
+@dp.callback_query(F.data == "check_sub")
+async def check_sub_callback_handler(callback: types.CallbackQuery):
+    if await check_subscription(callback.from_user.id):
+        await callback.message.edit_text("Obuna tasdiqlandi! Endi link yoki qo'shiqchi nomini yuborishingiz mumkin.")
+    else:
+        await callback.answer("Siz hali kanalga obuna bo'lmagansiz!", show_alert=True)
+
+# Media yuklash funksiyasi
+async def download_media(url, user_id, download_type="both"):
+    video_path = f"downloads/{user_id}_video.mp4"
+    audio_path_base = f"downloads/{user_id}_audio"
+    
+    if not os.path.exists("downloads"): os.makedirs("downloads")
+    
+    loop = asyncio.get_event_loop()
+
+    def run_dl(opts):
+        with YoutubeDL(opts) as ydl:
+            ydl.download([url])
+
+    tasks = []
+    
+    if download_type in ["both", "audio"]:
+        ydl_opts_audio = {
+            "format": "bestaudio/best",
+            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
+            "outtmpl": audio_path_base,
+            "noplaylist": True, "quiet": True,
+        }
+        tasks.append(loop.run_in_executor(None, run_dl, ydl_opts_audio))
+
+    if download_type in ["both", "video"]:
+        ydl_opts_video = {
+            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/mp4/best",
+            "outtmpl": video_path,
+            "noplaylist": True, "quiet": True,
+        }
+        tasks.append(loop.run_in_executor(None, run_dl, ydl_opts_video))
+
+    if tasks:
+        await asyncio.gather(*tasks)
+
+    return video_path if download_type in ["both", "video"] else None, \
+           audio_path_base + ".mp3" if download_type in ["both", "audio"] else None
+
+@dp.message(F.text.regexp(r"(https?://[^\s]+)"))
+async def process_link(message: types.Message):
+    if not await check_subscription(message.from_user.id):
+        await message.answer("Avval kanalga obuna bo'ling!", reply_markup=get_sub_keyboard())
+        return
+
+    url = message.text
+    status_msg = await message.answer("⏳ Media yuklanmoqda, iltimos kuting...")
+
+    try:
+        video_file, audio_file = await download_media(url, message.from_user.id, download_type="both")
+
+        if video_file and os.path.exists(video_file):
+            await message.answer_video(FSInputFile(video_file), caption="🎬 Video tayyor!")
+            os.remove(video_file)
+
+        if audio_file and os.path.exists(audio_file):
+            await message.answer_audio(FSInputFile(audio_file), caption="🎵 Musiqa tayyor!")
+            os.remove(audio_file)
+
+        await status_msg.delete()
+    except Exception as e:
+        logging.error(f"Xato: {e}")
+        await message.answer("❌ Xatolik yuz berdi. Linkni tekshiring.")
+        if status_msg: await status_msg.delete()
+
+user_search_results = {}
+
+@dp.message(F.text)
+async def search_artist_songs(message: types.Message):
+    if not await check_subscription(message.from_user.id):
+        await message.answer("Avval kanalga obuna bo'ling!", reply_markup=get_sub_keyboard())
+        return
+
+    artist_name = message.text
+    user_id = message.from_user.id
+    status_msg = await message.answer(f"⏳ '{artist_name}' bo'yicha qidirilmoqda...")
+
+    try:
+        ydl_opts = {
+            "format": "bestaudio", "noplaylist": True, "quiet": True,
+            "extract_flat": True, "force_generic_extractor": True, "default_search": "ytsearch10",
+        }
+        loop = asyncio.get_event_loop()
+        def search_yt(query):
+            with YoutubeDL(ydl_opts) as ydl:
+                return ydl.extract_info(query, download=False)
+
+        info = await loop.run_in_executor(None, search_yt, f"'{artist_name}' songs")
+        songs = []
+        if "entries" in info:
+            for entry in info["entries"]:
+                if entry: songs.append({"title": entry.get("title", "Nomsiz"), "url": entry.get("url")})
+
+        if not songs:
+            await message.answer(f"❌ '{artist_name}' bo'yicha qo'shiqlar topilmadi.")
+            await status_msg.delete()
+            return
+
+        user_search_results[user_id] = songs
+        builder = InlineKeyboardBuilder()
+        song_list_text = "Qo'shiqlar ro'yxati:\n"
+        for i, song in enumerate(songs[:10]):
+            song_list_text += f"{i+1}. {song['title']}\n"
+            builder.add(types.InlineKeyboardButton(text=str(i + 1), callback_data=f"select_song_{i}"))
+        builder.adjust(5)
+        await message.answer(song_list_text, reply_markup=builder.as_markup())
+        await status_msg.delete()
+    except Exception as e:
+        logging.error(f"Qidiruvda xato: {e}")
+        await message.answer("❌ Qidiruvda xatolik.")
+        if status_msg: await status_msg.delete()
+
+@dp.callback_query(F.data.startswith("select_song_"))
+async def select_song_callback_handler(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    if user_id not in user_search_results:
+        await callback.answer("Ro'yxat eskirgan, qayta qidiring.", show_alert=True)
+        return
+
+    index = int(callback.data.split("_")[2])
+    selected_song = user_search_results[user_id][index]
+    await callback.message.edit_text(f"⏳ '{selected_song['title']}' yuklanmoqda...")
+
+    try:
+        _, audio_file = await download_media(selected_song["url"], user_id, download_type="audio")
+        if audio_file and os.path.exists(audio_file):
+            await callback.message.answer_audio(FSInputFile(audio_file), caption=f"🎵 {selected_song['title']}")
+            os.remove(audio_file)
+        await callback.message.delete()
+    except Exception as e:
+        logging.error(f"Yuklashda xato: {e}")
+        await callback.message.answer("❌ Yuklashda xatolik.")
+
+async def on_startup(bot: Bot):
+    if BASE_WEBHOOK_URL:
+        await bot.set_webhook(f"{BASE_WEBHOOK_URL}{WEBHOOK_PATH}")
+        logging.info(f"Webhook o'rnatildi: {BASE_WEBHOOK_URL}{WEBHOOK_PATH}")
+    else:
+        logging.info("Polling rejimida ishga tushmoqda...")
+
+async def main():
+    if not os.path.exists("downloads"): os.makedirs("downloads")
+    
+    if BASE_WEBHOOK_URL:
+        dp.startup.register(on_startup)
+        app = web.Application()
+        webhook_requests_handler = SimpleRequestHandler(dispatcher=dp, bot=bot)
+        webhook_requests_handler.register(app, path=WEBHOOK_PATH)
+        setup_webhook(app, dp, bot=bot, webhook_url=f"{BASE_WEBHOOK_URL}{WEBHOOK_PATH}")
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, WEB_SERVER_HOST, WEB_SERVER_PORT)
+        await site.start()
+        await asyncio.Event().wait()
+    else:
+        await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
+aiogram==3.10.0
+yt-dlp==2026.3.17
+aiohttp==3.9.5
